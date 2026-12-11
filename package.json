@@ -6,6 +6,7 @@
     "dev": "bun run --watch src/index.ts"
   },
   "dependencies": {
+    "@paralleldrive/cuid2": "^3.3.0",
     "elysia": "latest"
   },
   "devDependencies": {
