@@ -1,23 +1,32 @@
-
-// ws/ws.ts
-
 import { Elysia } from "elysia";
 import { GameManager } from "../game/game-logic";
-import type { ClientSession, ClientMessage } from "./types";
+import type {
+    CaptureHistory,
+    GameConfig,
+    GameState,
+    PlayerData,
+} from "../type";
+import type {
+    ClientMessage,
+    ClientSession,
+    ServerMessage,
+    WSMessage,
+} from "./types";
 
-const gameManager = new GameManager();
+type Socket = {
+    id: string;
+    send: (data: string) => unknown;
+    close: () => unknown;
+};
 
-// Store active connections and their sessions.
 const sessions = new Map<string, ClientSession>();
+const sockets = new Map<string, Socket>();
 
-// Store sockets so we can broadcast to everyone.
-const sockets = new Map<string, { send: (data: any) => unknown }>();
-
-function send(socket: { send: (data: any) => unknown }, message: unknown) {
+function send(socket: Socket, message: ServerMessage): void {
     socket.send(JSON.stringify(message));
 }
 
-function broadcast(message: unknown) {
+function broadcast(message: ServerMessage): void {
     const payload = JSON.stringify(message);
 
     for (const socket of sockets.values()) {
@@ -25,172 +34,299 @@ function broadcast(message: unknown) {
     }
 }
 
-function broadcastGameState() {
+function broadcastGameState(): void {
     broadcast({
-        type: "GAME_STATE",
-        data: gameManager.getGameState()
+        event: "GAME_STATE",
+        data: gameManager.getGameState(),
     });
 }
 
+const gameManager = new GameManager(broadcastGameState);
+
 function sendError(
-    ws: { send: (data: any) => unknown },
-    message: string
-) {
-    send(ws, {
-        type: "ERROR",
-        data: { message }
+    socket: Socket,
+    code: string,
+    message: string,
+): void {
+    send(socket, {
+        event: "ERROR",
+        data: { code, message },
     });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseMessage(rawMessage: unknown): ClientMessage | null {
+    if (typeof rawMessage === "string") {
+        try {
+            const parsed: unknown = JSON.parse(rawMessage);
+            return isRecord(parsed) && typeof parsed.event === "string"
+                ? parsed as unknown as ClientMessage
+                : null;
+        } catch {
+            return null;
+        }
+    }
+
+    return isRecord(rawMessage) && typeof rawMessage.event === "string"
+        ? rawMessage as unknown as ClientMessage
+        : null;
+}
+
+function isGameConfig(data: unknown): data is GameConfig {
+    return isRecord(data)
+        && typeof data.col === "number"
+        && typeof data.row === "number"
+        && typeof data.duration === "number";
+}
+
+function isPlayerData(data: unknown): data is PlayerData {
+    return isRecord(data)
+        && typeof data.name === "string"
+        && typeof data.team === "number";
+}
+
+function isElementId(data: unknown): data is { elementId: string } {
+    return isRecord(data) && typeof data.elementId === "string";
+}
+
+function isSecret(data: unknown): data is { secret: string } {
+    return isRecord(data) && typeof data.secret === "string";
+}
+
+function hasData<T>(
+    message: WSMessage,
+    guard: (data: unknown) => data is T,
+): message is WSMessage<T> & { data: T } {
+    return guard(message.data);
+}
+
+function sendGameState(socket: Socket): void {
+    const data: GameState = gameManager.getGameState();
+    send(socket, { event: "GAME_STATE", data });
+}
+
+function sendCaptureHistory(socket: Socket): void {
+    const data: CaptureHistory[] = gameManager.getCaptureHistory();
+    send(socket, { event: "CAPTURE_HISTORY", data });
 }
 
 export const ws = new Elysia()
     .ws("/ws", {
-        open(ws) {
-            sessions.set(ws.id, { role: null });
-            sockets.set(ws.id, ws);
-
-            send(ws, {
-                type: "CONNECTED",
-                data: { connectionId: ws.id }
-            });
+        open(socket) {
+            sessions.set(socket.id, { role: null });
+            sockets.set(socket.id, socket as Socket);
         },
 
-        message(ws, rawMessage) {
-            let message: ClientMessage;
+        message(socket, rawMessage) {
+            const message = parseMessage(rawMessage);
+            const activeSocket = socket as Socket;
 
-            try {
-                message = (
-                    typeof rawMessage === "string"
-                        ? JSON.parse(rawMessage)
-                        : rawMessage
-                ) as ClientMessage;
-            } catch {
-                sendError(ws, "Invalid JSON message");
+            if (!message) {
+                sendError(activeSocket, "INVALID_MESSAGE", "Invalid WebSocket message");
                 return;
             }
 
-            const session = sessions.get(ws.id);
-
+            const session = sessions.get(socket.id);
             if (!session) {
-                sendError(ws, "Session not found");
+                sendError(activeSocket, "SESSION_NOT_FOUND", "Session not found");
                 return;
             }
 
-            switch (message.type) {
-                case "REGISTER_PLAYER": {
-                    if (session.role !== null) {
-                        return sendError(ws, "Already registered");
-                    }
-
-                    const player = gameManager.handlePlayerJoin(
-                        message.data
-                    );
-
-                    session.role = "PLAYER";
-                    session.player = player;
-
-                    send(ws, {
-                        type: "WELCOME",
-                        data: { playerId: player.id }
-                    });
-
-                    broadcastGameState();
-                    break;
-                }
-
+            switch (message.event) {
                 case "MASTER_AUTH": {
                     if (session.role !== null) {
-                        return sendError(ws, "Already registered");
+                        sendError(activeSocket, "ALREADY_AUTHENTICATED", "Already registered");
+                        return;
                     }
 
-                    if (message.data.key !== process.env.MASTER_KEY) {
-                        return sendError(ws, "Invalid master key");
+                    if (!hasData(message, isSecret)) {
+                        sendError(activeSocket, "INVALID_PAYLOAD", "Invalid MASTER_AUTH payload");
+                        return;
                     }
 
-                    session.role = "MASTER";
-
-                    send(ws, {
-                        type: "AUTHENTICATED",
-                        data: { role: "MASTER" }
+                    const success = message.data.secret === process.env.MASTER_SECRET;
+                    send(activeSocket, {
+                        event: "MASTER_AUTH_RESULT",
+                        data: {
+                            success,
+                            message: success ? undefined : "Invalid master secret",
+                        },
                     });
 
-                    send(ws, {
-                        type: "GAME_STATE",
-                        data: gameManager.getGameState()
+                    if (success) {
+                        session.role = "MASTER";
+                    }
+                    return;
+                }
+
+                case "JOIN_GAME": {
+                    if (session.role !== null) {
+                        sendError(activeSocket, "ALREADY_REGISTERED", "Already registered");
+                        return;
+                    }
+
+                    if (!hasData(message, isPlayerData)) {
+                        sendError(activeSocket, "INVALID_PAYLOAD", "Invalid JOIN_GAME payload");
+                        return;
+                    }
+
+                    const result = gameManager.handlePlayerJoin(message.data);
+                    if (!result.success) {
+                        send(activeSocket, {
+                            event: "JOIN_GAME_RESULT",
+                            data: { success: false, message: result.message },
+                        });
+                        return;
+                    }
+
+                    session.role = "PLAYER";
+                    session.player = result.data.player;
+                    send(activeSocket, {
+                        event: "JOIN_GAME_RESULT",
+                        data: {
+                            success: true,
+                            playerId: result.data.player.id,
+                        },
                     });
+                    sendGameState(activeSocket);
+                    return;
+                }
 
-                    console.log("Master login")
+                case "LEAVE_GAME": {
+                    if (session.role !== "PLAYER" || !session.player) {
+                        sendError(activeSocket, "PERMISSION_DENIED", "Permission denied");
+                        return;
+                    }
 
-                    break;
+                    gameManager.handlePlayerLeave(session.player.id);
+                    session.role = null;
+                    session.player = undefined;
+                    return;
+                }
+
+                case "CAPTURE_BLOCK": {
+                    if (session.role !== "PLAYER" || !session.player) {
+                        sendError(activeSocket, "PERMISSION_DENIED", "Permission denied");
+                        return;
+                    }
+
+                    if (!hasData(message, isElementId)) {
+                        sendError(activeSocket, "INVALID_PAYLOAD", "Invalid CAPTURE_BLOCK payload");
+                        return;
+                    }
+
+                    const result = gameManager.handlePlayerAction(
+                        session.player.id,
+                        message.data.elementId,
+                    );
+                    send(activeSocket, {
+                        event: "CAPTURE_RESULT",
+                        data: {
+                            success: result.success,
+                            message: result.success ? undefined : result.message,
+                        },
+                    });
+                    return;
                 }
 
                 case "CREATE_GAME": {
                     if (session.role !== "MASTER") {
-                        return sendError(ws, "Permission denied");
+                        sendError(activeSocket, "PERMISSION_DENIED", "Permission denied");
+                        return;
                     }
 
-                    gameManager.createGame(message.data);
-                    broadcastGameState();
-                    break;
+                    if (!hasData(message, isGameConfig)) {
+                        sendError(activeSocket, "INVALID_PAYLOAD", "Invalid CREATE_GAME payload");
+                        return;
+                    }
+
+                    const result = gameManager.createGame(message.data);
+                    if (!result.success) {
+                        sendError(activeSocket, "INVALID_GAME_STATE", result.message);
+                    }
+                    return;
                 }
 
                 case "START_GAME": {
                     if (session.role !== "MASTER") {
-                        return sendError(ws, "Permission denied");
+                        sendError(activeSocket, "PERMISSION_DENIED", "Permission denied");
+                        return;
                     }
 
-                    gameManager.startGame();
-                    broadcastGameState();
-                    break;
+                    const result = gameManager.startGame();
+                    if (!result.success) {
+                        sendError(activeSocket, "INVALID_GAME_STATE", result.message);
+                    }
+                    return;
                 }
 
                 case "END_GAME": {
                     if (session.role !== "MASTER") {
-                        return sendError(ws, "Permission denied");
+                        sendError(activeSocket, "PERMISSION_DENIED", "Permission denied");
+                        return;
                     }
 
-                    gameManager.endGame();
-                    broadcastGameState();
-                    break;
+                    const result = gameManager.endGame();
+                    if (!result.success) {
+                        sendError(activeSocket, "INVALID_GAME_STATE", result.message);
+                    }
+                    return;
                 }
 
-                case "GAME_ACTION": {
-                    if (session.role !== "PLAYER" || !session.player) {
-                        return sendError(ws, "Permission denied");
+                case "RESTART_GAME": {
+                    if (session.role !== "MASTER") {
+                        sendError(activeSocket, "PERMISSION_DENIED", "Permission denied");
+                        return;
                     }
 
-                    gameManager.handlePlayerAction(
-                        session.player.id,
-                        message.data
-                    );
+                    if (!hasData(message, isGameConfig)) {
+                        sendError(activeSocket, "INVALID_PAYLOAD", "Invalid RESTART_GAME payload");
+                        return;
+                    }
 
-                    broadcastGameState();
-                    break;
+                    const result = gameManager.restartGame(message.data);
+                    if (!result.success) {
+                        sendError(activeSocket, "INVALID_GAME_STATE", result.message);
+                    }
+                    return;
                 }
 
-                case "LEAVE": {
-                    if (session.role === "PLAYER" && session.player) {
-                        gameManager.handlePlayerLeave(session.player.id);
-                        broadcastGameState();
+                case "GET_GAME_STATE": {
+                    if (session.role === null) {
+                        sendError(activeSocket, "PERMISSION_DENIED", "Permission denied");
+                        return;
                     }
 
-                    ws.close();
-                    break;
+                    sendGameState(activeSocket);
+                    return;
+                }
+
+                case "GET_CAPTURE_HISTORY": {
+                    if (session.role !== "MASTER") {
+                        sendError(activeSocket, "PERMISSION_DENIED", "Permission denied");
+                        return;
+                    }
+
+                    sendCaptureHistory(activeSocket);
+                    return;
                 }
 
                 default:
-                    sendError(ws, "Unknown message type");
+                    sendError(activeSocket, "UNKNOWN_EVENT", "Unknown event");
             }
         },
 
-        close(ws) {
-            const session = sessions.get(ws.id);
+        close(socket) {
+            const session = sessions.get(socket.id);
 
+            sockets.delete(socket.id);
             if (session?.role === "PLAYER" && session.player) {
                 gameManager.handlePlayerLeave(session.player.id);
-                broadcastGameState();
             }
 
-            sessions.delete(ws.id);
-            sockets.delete(ws.id);
-        }
+            sessions.delete(socket.id);
+        },
     });

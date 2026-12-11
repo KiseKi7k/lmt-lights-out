@@ -1,19 +1,23 @@
-import { GameState } from "../type"
+import type { GameConfig, GameState } from "../type";
 
 export const createInitGameState = (): GameState => {
     return {
         status: "NONE",
-        board: {col: 8, row: 8},
+        board: { col: 8, row: 8 },
+        duration: 180,
+        endTime: null,
         blocks: [],
-        players: []
-    }
-}
+        players: [],
+    };
+};
 
-export const createGameState = (col: number, row: number): GameState => {
+export const createGameState = ({ col, row, duration }: GameConfig): GameState => {
     return {
         status: "WAITING",
-        board: {col, row},
+        board: { col, row },
+        duration,
+        endTime: null,
         blocks: [],
-        players: []
-    }
-}
+        players: [],
+    };
+};

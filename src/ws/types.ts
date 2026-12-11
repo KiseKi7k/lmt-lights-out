@@ -1,6 +1,10 @@
-// ws/ws.types.ts
-
-import type { CreateGameParams, GameState, Player, PlayerAction, PlayerData } from "../type";
+import type {
+    CaptureHistory,
+    GameConfig,
+    GameState,
+    Player,
+    PlayerData,
+} from "../type";
 
 export type ClientRole = "PLAYER" | "MASTER" | null;
 
@@ -9,17 +13,26 @@ export type ClientSession = {
     player?: Player;
 };
 
+export type WSMessage<T = unknown> = {
+    event: string;
+    data?: T;
+};
+
 export type ClientMessage =
-    | { type: "REGISTER_PLAYER"; data: PlayerData }
-    | { type: "MASTER_AUTH"; data: { key: string } }
-    | { type: "GAME_ACTION"; data: PlayerAction }
-    | { type: "CREATE_GAME"; data: CreateGameParams }
-    | { type: "START_GAME" }
-    | { type: "END_GAME" }
-    | { type: "LEAVE" };
+    | (WSMessage<{ secret: string }> & { event: "MASTER_AUTH" })
+    | (WSMessage<GameConfig> & { event: "CREATE_GAME" | "RESTART_GAME" })
+    | (WSMessage & { event: "START_GAME" | "END_GAME" | "GET_GAME_STATE" })
+    | (WSMessage<PlayerData> & { event: "JOIN_GAME" })
+    | (WSMessage<{ elementId: string }> & { event: "CAPTURE_BLOCK" })
+    | (WSMessage & { event: "LEAVE_GAME" | "GET_CAPTURE_HISTORY" });
 
 export type ServerMessage =
-    | { type: "CONNECTED"; data: { connectionId: string } }
-    | { type: "WELCOME"; data: { playerId: string } }
-    | { type: "GAME_STATE"; data: GameState }
-    | { type: "ERROR"; data: { message: string } };
+    | (WSMessage<{ success: boolean; message?: string }> & {
+        event: "MASTER_AUTH_RESULT" | "CAPTURE_RESULT";
+    })
+    | (WSMessage<{ success: boolean; playerId?: string; message?: string }> & {
+        event: "JOIN_GAME_RESULT";
+    })
+    | (WSMessage<GameState> & { event: "GAME_STATE" })
+    | (WSMessage<CaptureHistory[]> & { event: "CAPTURE_HISTORY" })
+    | (WSMessage<{ code: string; message: string }> & { event: "ERROR" });
